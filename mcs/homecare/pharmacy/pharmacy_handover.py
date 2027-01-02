@@ -18,8 +18,8 @@ def _item(db, key):
 
 
 def confirm_tx(db, values, *, actor, registry):
-    """One comparison of one kept-at-office line. The same handover retried is the registry's
-    idempotency concern; a second, different look at the same version is a correction chain."""
+    """One comparison of one kept-at-office line. The same look retried returns its first record;
+    a second, different look at the same version is a correction chain."""
     if not db.in_transaction:
         raise RuntimeError("handover confirm outside transaction")
     require_pharmacist(db, actor, registry)
@@ -53,6 +53,20 @@ def confirm_tx(db, values, *, actor, registry):
             bad.append("corrects")
     if bad:
         raise InvalidFields(bad)
+    # The same look resent after a lost answer is the same fact, not another correction.
+    # A correction carries a different ``corrects`` and therefore still appends.
+    same_sql = ("SELECT * FROM pharmacy_handover_confirmations WHERE item_key=? AND item_version=? "
+                "AND confirmed_by=? AND result=? AND reason=? AND "
+                + ("actual_quantity IS NULL" if result == "match" else "actual_quantity=?")
+                + (" AND corrects IS NULL" if corrects is None else " AND corrects=?")
+                + " ORDER BY confirmation_id DESC LIMIT 1")
+    same_args = [item["item_key"], item["version"], actor, result, reason]
+    if result == "mismatch":
+        same_args.append(actual)
+    if corrects is not None:
+        same_args.append(corrects)
+    if (existing := db.execute(same_sql, tuple(same_args)).fetchone()) is not None:
+        return dict(existing)
     now = time.time()
     row = dict(item_key=item["item_key"], item_version=item["version"], result=result,
                actual_quantity=actual if result == "mismatch" else None, reason=reason,
@@ -83,6 +97,19 @@ def _latest_by_item(db, keys):
     return latest
 
 
+def attach_current(db, rows):
+    """Attach the newest comparison to residual rows without another query per row.
+
+    ``handover_confirmation`` is the comparison of the row's current version. ``handover_prior``
+    is the newest comparison of an older version. Either value is ``None`` when absent."""
+    latest = _latest_by_item(db, [row["item_key"] for row in rows])
+    for row in rows:
+        mark = latest.get(row["item_key"])
+        row["handover_confirmation"] = mark if mark and mark["item_version"] == row["version"] else None
+        row["handover_prior"] = mark if mark and mark["item_version"] != row["version"] else None
+    return rows
+
+
 def unconfirmed(db, patient_ids=None):
     """Kept-at-office lines whose current version no confirmation covers, with the facts to compare.
 
@@ -107,8 +134,10 @@ def unconfirmed(db, patient_ids=None):
     return out
 
 
-def history(db, item_key):
+def history(db, item_key, patient_id=None):
     """Every comparison of one line, oldest first: what changed, who confirmed, which it corrected."""
-    _item(db, item_key)
+    item = _item(db, item_key)
+    if patient_id is not None and item["patient_id"] != patient_id:
+        raise InvalidFields(["item"])
     return [dict(row) for row in db.execute(
         "SELECT * FROM pharmacy_handover_confirmations WHERE item_key=? ORDER BY confirmation_id", (item_key,))]

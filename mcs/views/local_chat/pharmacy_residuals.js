@@ -258,6 +258,104 @@ function residualChange(row) {
   return node;
 }
 
+// 薬局で保管する持ち帰り残薬は、数量を変えずに受け渡し時の照合だけを追記する。
+function handoverSubject(row) {
+  return Boolean(row.taken_at) && !row.removed && row.disposition === "kept_at_office";
+}
+
+function handoverConfirmationText(row) {
+  const current = row.handover_confirmation, prior = row.handover_prior;
+  if (current?.result === "match") return ["持ち帰り量との一致を確認済みです。", "hc-quiet"];
+  if (current?.result === "mismatch") return [
+    "受け渡しの数量が食い違います。実数 " + current.actual_quantity + row.unit + "。理由: " + current.reason,
+    "state-note"];
+  if (prior) return ["元の明細が変わったため、受け渡しをもう一度照合してください。前回は第" + prior.item_version + "版の照合です。", "state-note"];
+  return ["薬局で保管しています。職員間で受け渡したときは、持ち帰り量と実際の数量を照合して記録できます。", "state-note"];
+}
+
+function handoverResultText(entry, unit) {
+  const parts = [entry.result === "match" ? "一致" : "食い違い", "第" + entry.item_version + "版"];
+  if (entry.result === "mismatch") parts.push("実数 " + entry.actual_quantity + unit, entry.reason);
+  if (entry.corrects) parts.push("照合" + entry.corrects + "の訂正");
+  return parts.filter(Boolean).join("　");
+}
+
+function handoverHistoryPanel(row, reload) {
+  const patient = row.patient_id;
+  return pharmacyEvidence("受け渡しの照合履歴", async () => {
+    const data = await api("hc/pharmacy/residual-handovers", {patient, item: row.item_key});
+    if (data?.patient !== patient || !Array.isArray(data.history)) throw new Error();
+    if (!data.history.length) return el("p", "受け渡しの照合はまだありません。", "hc-quiet");
+    const list = el("ul", null, "visit-note-list");
+    for (const entry of data.history) {
+      list.append(el("li", null, "", el("p", handoverResultText(entry, row.unit)),
+        el("p", [entry.confirmed_at != null && "確認日時 " + fmt(entry.confirmed_at),
+          entry.confirmed_by && "確認者 " + staffLabel(entry.confirmed_by)].filter(Boolean).join(" ・ "), "hc-quiet")));
+    }
+    return list;
+  }, reload);
+}
+
+function handoverDecision(row, result, values = {}) {
+  const current = row.handover_confirmation;
+  const mismatch = result === "mismatch";
+  const quantity = mismatch ? Number(values.actual_quantity) : null;
+  const reason = mismatch ? values.reason.trim() : "";
+  const fields = [rxPatient(row.patient_id), ["薬剤", row.drug_name],
+    ["持ち帰り量", row.taken_quantity + row.unit], ["結果", mismatch ? "食い違い" : "一致"]];
+  if (mismatch) fields.push(["実際の数量", quantity + row.unit], ["理由", reason]);
+  return {
+    op: "pharmacy/residual-handover.confirm",
+    body: {patient: row.patient_id, item: row.item_key, expected_item_version: row.version, result,
+      actual_quantity: quantity, reason, corrects: current?.confirmation_id || null},
+    review: {title: "受け渡しの照合を記録しますか", fields, accept: "照合を記録"},
+    verify: ({record}) => Number.isSafeInteger(record?.confirmation_id) && record.item_key === row.item_key &&
+      record.item_version === row.version && record.result === result &&
+      (!mismatch || record.actual_quantity === quantity && record.reason === reason),
+    saved: "照合を記録しました。",
+  };
+}
+
+function handoverMatchControl(row, reload) {
+  const actions = recordActions("一致を記録", reload);
+  const button = el("button", "一致を記録", "button", {type: "button"});
+  button.onclick = () => actions.submit(handoverDecision(row, "match"), {guard: rxPaperReadGuard()});
+  actions.controls.append(button);
+  return actions.box;
+}
+
+function handoverMismatchForm(row, reload) {
+  const label = "食い違いを記録", spec = [["actual_quantity", "実際の数量 " + row.unit + "（必須）", "number"],
+    ["reason", "食い違いの理由（必須）"]];
+  const actions = recordActions(label, reload), form = el("form", null, "visit-task-form", {autocomplete: "off"});
+  const grid = el("div", null, "work-fields", spec.map(item => rxPaperField(item, "")));
+  const submit = el("button", label, "button button-primary", {type: "submit"});
+  submit.style.minHeight = "44px";
+  actions.controls.append(grid, submit);
+  form.append(actions.box);
+  const reset = guardForm(form, label);
+  bindEditorDraft(form, ["residualHandover", row.patient_id, row.item_key, row.version]);
+  const quantity = grid.querySelector('[name="actual_quantity"]');
+  quantity.step = "any";
+  quantity.min = "0";
+  form.onsubmit = event => {
+    event.preventDefault();
+    const values = formValues(grid, spec), actual = Number(values.actual_quantity), reason = values.reason.trim();
+    if (!(actual >= 0) || quantity.validity?.badInput) {actions.message.textContent = "実際の数量を0以上の数字で入力してください。"; quantity.focus(); return;}
+    if (actual === Number(row.taken_quantity)) {actions.message.textContent = "持ち帰り量と同じときは一致を記録してください。"; quantity.focus(); return;}
+    if (!reason) {actions.message.textContent = "食い違いの理由を入力してください。"; grid.querySelector('[name="reason"]').focus(); return;}
+    return actions.submit({...handoverDecision(row, "mismatch", values), clearDraft: reset},
+      {guard: rxPaperReadGuard()});
+  };
+  return form;
+}
+
+function handoverControls(row, reload) {
+  const controls = el("div", null, "card-actions", handoverMatchControl(row, reload),
+    rxPaperAction("食い違いを記録", () => handoverMismatchForm(row, reload)));
+  return restrictToActor(controls, () => hc.resident && rxProfession());
+}
+
 function residualEntry(row, reload) {
   const patient = row.patient_id, node = residualDescription(row), base = residualBase(row);
   const context = [rxPatient(patient), ["薬剤", row.drug_name]];
@@ -269,6 +367,11 @@ function residualEntry(row, reload) {
   const active = uses.some(use => !use.cancelled_at);
   if (row.remaining != null) node.append(el("p", "残り " + row.remaining + row.unit));
   for (const use of uses) node.append(residualUseEntry(row, use, reload));
+  if (handoverSubject(row)) {
+    const [text, className] = handoverConfirmationText(row);
+    node.append(el("p", text, className), handoverHistoryPanel(row, reload));
+    if (row.handover_confirmation?.result !== "match") node.append(handoverControls(row, reload));
+  }
   if (row.visit_cancelled) {
     node.append(el("p", "取り消した訪問の記録です。", "hc-caution"));
   } else if (row.recounted_on) {

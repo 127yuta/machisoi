@@ -8,6 +8,7 @@ from homecare_records import (InvalidFields, get, page, record_id, require_actor
                               text_field, unknown_fields)
 from homecare_store import Conflict, audit
 import pharmacy_dispensing as dispensing
+import pharmacy_handover
 import pharmacy_prescriptions as prescriptions
 from pharmacy_receipts import active_prescription, active_visit, local_minute, patient_reference
 import pharmacy_residual_adjustments as adjustments
@@ -297,6 +298,7 @@ def listing(db, patient, visit, params):
 
     result = page(fetch, params, size=50)
     _attach_uses(db, result["items"])
+    pharmacy_handover.attach_current(db, result["items"])
     dispensing.attach_removals(db, patient, result["items"], "item_key")
     if visit is not None:
         result["check"] = check(db, patient, visit)

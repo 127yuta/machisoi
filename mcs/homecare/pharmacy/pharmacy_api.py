@@ -1188,7 +1188,7 @@ def _write_delivery_assign(db, body, op, ctx):
 def _read_residual_handovers(db, params, ctx):
     patient = _id(params.get("patient"))
     return {"patient": patient, "unconfirmed": pharmacy_handover.unconfirmed(db, [patient]),
-            "history": pharmacy_handover.history(db, _id(params["item"])) if params.get("item") else []}
+            "history": pharmacy_handover.history(db, _id(params["item"]), patient) if params.get("item") else []}
 
 
 def _read_deliveries(db, params, ctx):
