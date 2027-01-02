@@ -78,17 +78,23 @@ async function checkUnconfirmedMatchFlow() {
     assert.equal(posted.result, "match"); assert.equal(posted.actual_quantity, null);
     assert.equal(posted.reason, "", "a match records no quantity or reason"); assert.equal(posted.corrects, null);
     assert.equal(h.reloads, 1, "the residual detail reloads after the confirmed write");
+    const fold = node.querySelectorAll("details").find(details => /受け渡しの照合履歴/.test(content(details.querySelector("summary"))));
+    fold.open = true;
+    await fold.ontoggle();
+    await settle();
+    assert.match(content(fold), /受け渡しの照合はまだありません/, "a line from before use has an empty history rather than a fabricated one");
   } finally {h.restore();}
 }
 
 async function checkMismatchValidationAndPost() {
   const h = harness();
   try {
-    const node = entry(h, row());
+    const node = entry(h, row({unit: "包"}));
     buttonIn(node, "食い違いを記録").click();
     await settle();
     const form = node.querySelector("form");
     assert.ok(form, "the mismatch input opens inline");
+    assert.match(content(form), /実際の数量 包/, "the actual quantity keeps the source line's unit");
     const quantity = form.querySelector('[name="actual_quantity"]'), reason = form.querySelector('[name="reason"]');
     quantity.value = "6"; reason.value = "合成 同数";
     form.onsubmit({preventDefault() {}});
